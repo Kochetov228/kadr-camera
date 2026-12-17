@@ -41,6 +41,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -74,14 +75,19 @@ class MainActivity : ComponentActivity() {
                     onSurface = Color.White
                 )
             ) {
-                ProbeScreen()
+                var showProbe by rememberSaveable { mutableStateOf(false) }
+                if (showProbe) {
+                    ProbeScreen(onBack = { showProbe = false })
+                } else {
+                    CameraScreen(onOpenProbe = { showProbe = true })
+                }
             }
         }
     }
 }
 
 @Composable
-private fun ProbeScreen() {
+private fun ProbeScreen(onBack: (() -> Unit)? = null) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var report by remember { mutableStateOf("") }
@@ -118,6 +124,11 @@ private fun ProbeScreen() {
             .padding(horizontal = 14.dp, vertical = 8.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
+            if (onBack != null) {
+                TextButton(onClick = onBack) {
+                    Text("← Назад", color = Accent)
+                }
+            }
             Column(modifier = Modifier.weight(1f)) {
                 Text("Кадр", color = Accent, fontSize = 22.sp, fontWeight = FontWeight.Bold)
                 Text("пробник камеры · v0.1", color = Muted, fontSize = 12.sp)
