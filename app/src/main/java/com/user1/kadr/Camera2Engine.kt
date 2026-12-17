@@ -11,6 +11,8 @@ import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureFailure
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
 import android.media.ImageReader
 import android.net.Uri
 import android.os.Build
@@ -22,6 +24,7 @@ import android.util.Size
 import android.view.Surface
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.io.IOException
 import java.text.SimpleDateFormat
@@ -151,11 +154,25 @@ class Camera2Engine(private val context: Context) {
         }
     }
 
-    suspend fun captureJpeg(flash: Boolean): ByteArray = withTimeout(8000) {
+    suspend fun captureJpeg(flash: Boolean): ByteArray {
+        // Для вспышки сначала обязательно прогоняем precapture (замер экспозиции со вспышкой),
+        // иначе кадр получается тёмным: AE считает, что вспышка сработает, а её нет.
+        var useFlash = flash && hasFlash && facing == CameraCharacteristics.LENS_FACING_BACK
+        if (useFlash) {
+            useFlash = runPrecapture()
+        }
+        try {
+            return withTimeout(8000) { doCapture(useFlash) }
+        } finally {
+            if (useFlash) restorePreview()
+        }
+    }
+
+    private suspend fun doCapture(useFlash: Boolean): ByteArray {
         val dev = device ?: throw IOException("камера не открыта")
         val sess = session ?: throw IOException("сессия не готова")
         val reader = jpegReader ?: throw IOException("нет приёмника кадров")
-        suspendCancellableCoroutine<ByteArray> { cont ->
+        return suspendCancellableCoroutine<ByteArray> { cont ->
             reader.setOnImageAvailableListener({ r ->
                 try {
                     val img = r.acquireNextImage()
@@ -178,7 +195,6 @@ class Camera2Engine(private val context: Context) {
             req.addTarget(reader.surface)
             req.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
             req.set(CaptureRequest.CONTROL_AF_MODE, afMode)
-            val useFlash = flash && hasFlash && facing == CameraCharacteristics.LENS_FACING_BACK
             req.set(
                 CaptureRequest.CONTROL_AE_MODE,
                 if (useFlash) CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH
@@ -289,12 +305,98 @@ class Camera2Engine(private val context: Context) {
         return Rect(left, top, left + cw2, top + ch2)
     }
 
-    private fun jpegOrientation(): Int {
-        return if (facing == CameraCharacteristics.LENS_FACING_FRONT) {
-            (360 - sensorOrientation) % 360
-        } else {
-            sensorOrientation
+    /**
+     * Precapture-последовательность перед снимком со вспышкой:
+     * шлём триггер START и ждём, пока AE перейдёт в состояние, готовое к вспышке.
+     * Возвращает true, если вспышка готова; при таймауте/ошибке — false (снимаем без неё, чтобы не было темноты).
+     */
+    private suspend fun runPrecapture(): Boolean {
+        val dev = device ?: return false
+        val sess = session ?: return false
+        val pSurface = previewSurface ?: return false
+        val preBuilder = try {
+            dev.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                addTarget(pSurface)
+                set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                set(CaptureRequest.CONTROL_AF_MODE, afMode)
+                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH)
+                if (oisSupported) {
+                    set(
+                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+                    )
+                }
+                set(CaptureRequest.SCALER_CROP_REGION, cropRectFor(zoomFactor))
+                set(
+                    CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
+                    CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_START
+                )
+            }
+        } catch (e: Throwable) {
+            return false
         }
+
+        val ready = withTimeoutOrNull(2500) {
+            suspendCancellableCoroutine<Boolean> { cont ->
+                val cb = object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureCompleted(
+                        session: CameraCaptureSession,
+                        request: CaptureRequest,
+                        result: TotalCaptureResult
+                    ) {
+                        val aeState = result.get(CaptureResult.CONTROL_AE_STATE)
+                        if (aeState == null ||
+                            aeState == CaptureResult.CONTROL_AE_STATE_PRECONVERGED ||
+                            aeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED ||
+                            aeState == CaptureResult.CONTROL_AE_STATE_CONVERGED
+                        ) {
+                            if (cont.isActive) cont.resume(true)
+                        }
+                    }
+
+                    override fun onCaptureFailed(
+                        session: CameraCaptureSession,
+                        request: CaptureRequest,
+                        failure: CaptureFailure
+                    ) {
+                        if (cont.isActive) cont.resume(false)
+                    }
+                }
+                try {
+                    sess.setRepeatingRequest(preBuilder.build(), cb, handler)
+                } catch (e: Throwable) {
+                    if (cont.isActive) cont.resume(false)
+                }
+            }
+        } ?: false
+
+        // Убираем триггер, оставляя режим вспышки для самого кадра.
+        try {
+            preBuilder.set(
+                CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
+                CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE
+            )
+            sess.setRepeatingRequest(preBuilder.build(), null, handler)
+        } catch (e: Throwable) {
+            // ignore
+        }
+        return ready
+    }
+
+    private fun restorePreview() {
+        val pb = previewBuilder ?: return
+        val sess = session ?: return
+        try {
+            sess.setRepeatingRequest(pb.build(), null, handler)
+        } catch (e: Throwable) {
+            // ignore
+        }
+    }
+
+    private fun jpegOrientation(): Int {
+        // Для задней камеры (сенсор 90°) и фронтальной (270°) в портретной ориентации
+        // нужный поворот JPEG совпадает с SENSOR_ORIENTATION.
+        return sensorOrientation
     }
 
     @Suppress("DEPRECATION")
