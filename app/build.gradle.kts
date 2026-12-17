@@ -12,8 +12,8 @@ android {
         applicationId = "com.user1.kadr"
         minSdk = 26
         targetSdk = 35
-        versionCode = 7
-        versionName = "0.7.0-ai"
+        versionCode = 8
+        versionName = "0.8.0-ai2"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -54,5 +54,5 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("androidx.exifinterface:exifinterface:1.3.7")
     implementation("com.google.mediapipe:tasks-vision:0.10.14")
-    implementation("com.google.ai.edge.litertlm:litertlm-android:0.16.1")
+    implementation("com.google.ai.edge.litertlm:litertlm-android:0.21.0")
 }

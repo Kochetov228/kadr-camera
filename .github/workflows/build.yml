@@ -21,7 +21,7 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.9'
+          gradle-version: '8.14.3'
 
       - name: Assemble debug APK
         run: gradle assembleDebug --no-daemon --stacktrace
@@ -35,6 +35,6 @@ jobs:
         with:
           tag_name: latest
           name: "Кадр — камера с ИИ-наводкой"
-          body: "v0.7: умный скан с локальной ИИ-моделью Gemma 4 E2B (скачивается один раз ~2.5 ГБ, работает офлайн). Жми ✦: ИИ выбирает красивый сюжет, ставит рамку-кроп, пишет совет и подсказывает зум; после приближения — Ready и авто-снимок. Есть быстрый скан без ИИ (детектор)."
+          body: "v0.8: обновлён движок LiteRT-LM до 0.21.0 (поддержка Gemma 4 E2B) — модель, уже скачанная в v0.7, скачивать заново не нужно. Ошибки ИИ теперь показываются полностью с кнопкой Копировать."
           files: kadr.apk
           make_latest: true

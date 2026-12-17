@@ -1,6 +1,8 @@
 package com.user1.kadr
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
@@ -13,6 +15,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import android.view.TextureView
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
@@ -30,13 +33,16 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.LinearProgressIndicator
@@ -189,6 +195,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
     var dlTotal by remember { mutableStateOf(0L) }
     var downloadError by remember { mutableStateOf<String?>(null) }
     var downloadJob by remember { mutableStateOf<Job?>(null) }
+    var aiError by remember { mutableStateOf<String?>(null) }
 
     val engine = remember { Camera2Engine(context) }
     val vision = remember { VisionEngine(context) { boxes -> detections = boxes } }
@@ -391,8 +398,9 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                 ticker.cancel()
                 countdown = null
                 if (mode == GuideMode.SCANNING) {
-                    infoLine = "ИИ не смог: ${e.message ?: e.javaClass.simpleName}"
                     mode = GuideMode.IDLE
+                    infoLine = null
+                    aiError = e.message ?: e.javaClass.simpleName
                 }
             }
         }
@@ -965,6 +973,62 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text("Отмена", color = MutedText)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Диалог с полным текстом ошибки ИИ
+        val errText = aiError
+        if (errText != null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.78f))
+                    .pointerInput(Unit) { detectTapGestures { } },
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    modifier = Modifier
+                        .padding(horizontal = 18.dp)
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(Color(0xFF1C1C1E))
+                        .padding(18.dp)
+                ) {
+                    Text("ИИ не запустился", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Text(
+                        text = errText,
+                        color = Color(0xFFE8E8EA),
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp,
+                        fontFamily = FontFamily.Monospace,
+                        modifier = Modifier
+                            .heightIn(max = 260.dp)
+                            .verticalScroll(rememberScrollState())
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                cm.setPrimaryClip(ClipData.newPlainText("kadr ai error", errText))
+                                Toast.makeText(context, "Скопировано", Toast.LENGTH_SHORT).show()
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = Yellow, contentColor = Color.Black),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Копировать", fontWeight = FontWeight.Bold)
+                        }
+                        Button(
+                            onClick = { aiError = null },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2C2C2E), contentColor = Color.White),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Закрыть")
                         }
                     }
                 }
