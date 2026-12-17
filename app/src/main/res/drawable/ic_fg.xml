@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- уголки рамки-видоискателя -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFD21E"
+        android:strokeWidth="5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M36,46 L36,36 L46,36 M62,36 L72,36 L72,46 M72,62 L72,72 L62,72 M46,72 L36,72 L36,62" />
+    <!-- центр «прицела» -->
+    <path
+        android:fillColor="#FFD21E"
+        android:pathData="M54,46 A8,8 0 1,1 53.99,46 Z" />
+</vector>
