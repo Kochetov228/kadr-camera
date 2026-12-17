@@ -13,6 +13,7 @@ import android.hardware.camera2.CaptureFailure
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
+import android.media.Image
 import android.media.ImageReader
 import android.net.Uri
 import android.os.Build
@@ -52,6 +53,20 @@ class Camera2Engine(private val context: Context) {
     private var previewSurface: Surface? = null
     private var previewBuilder: CaptureRequest.Builder? = null
     private var jpegReader: ImageReader? = null
+    private var analysisReader: ImageReader? = null
+    private var analysisSurface: Surface? = null
+
+    @Volatile
+    private var frameListener: ((Image) -> Unit)? = null
+
+    /** На сколько градусов нужно повернуть кадр анализа (совпадает с JPEG-ориентацией). */
+    val frameRotation: Int
+        get() = sensorOrientation
+
+    /** Слушатель кадров анализа (YUV). Вызывается на фоновом потоке камеры; обязан закрыть Image. */
+    fun setFrameListener(l: ((Image) -> Unit)?) {
+        frameListener = l
+    }
 
     private var activeArray: Rect = Rect(0, 0, 4000, 3000)
     private var zoomFactor: Float = 1f
@@ -111,16 +126,41 @@ class Camera2Engine(private val context: Context) {
             val reader = ImageReader.newInstance(jpegSize.width, jpegSize.height, ImageFormat.JPEG, 2)
             jpegReader = reader
 
+            // Поток для анализа (детектор объектов): небольшой YUV 4:3
+            val yuvSizes = map.getOutputSizes(ImageFormat.YUV_420_888)?.toList() ?: emptyList()
+            val aCands = yuvSizes.filter {
+                abs(it.width.toFloat() / it.height - 4f / 3f) < 0.02f && it.width >= 640
+            }
+            val analysisSize = aCands.minByOrNull { it.width.toLong() * it.height }
+                ?: yuvSizes.maxByOrNull { it.width.toLong() * it.height }
+                ?: Size(640, 480)
+            val aReader = ImageReader.newInstance(analysisSize.width, analysisSize.height, ImageFormat.YUV_420_888, 2)
+            analysisReader = aReader
+            val aSurface = aReader.surface
+            analysisSurface = aSurface
+            aReader.setOnImageAvailableListener({ r ->
+                try {
+                    val img = r.acquireLatestImage()
+                    if (img != null) {
+                        val l = frameListener
+                        if (l != null) l(img) else img.close()
+                    }
+                } catch (e: Throwable) {
+                    // ignore
+                }
+            }, handler)
+
             val dev = withTimeout(4000) { openDevice(cameraId) }
             device = dev
             val sess = withTimeout(5000) {
-                createSession(dev, listOf(pSurface, reader.surface))
+                createSession(dev, listOf(pSurface, reader.surface, aSurface))
             }
             session = sess
 
             zoomFactor = factor.coerceAtLeast(1f)
             val builder = dev.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
             builder.addTarget(pSurface)
+            builder.addTarget(aSurface)
             builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
             builder.set(CaptureRequest.CONTROL_AF_MODE, afMode)
             builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
@@ -274,6 +314,13 @@ class Camera2Engine(private val context: Context) {
         }
         jpegReader = null
         try {
+            analysisReader?.close()
+        } catch (e: Throwable) {
+            // ignore
+        }
+        analysisReader = null
+        analysisSurface = null
+        try {
             previewSurface?.release()
         } catch (e: Throwable) {
             // ignore
@@ -317,6 +364,7 @@ class Camera2Engine(private val context: Context) {
         val preBuilder = try {
             dev.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                 addTarget(pSurface)
+                analysisSurface?.let { if (it.isValid) addTarget(it) }
                 set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
                 set(CaptureRequest.CONTROL_AF_MODE, afMode)
                 set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH)

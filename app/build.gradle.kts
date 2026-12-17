@@ -12,8 +12,16 @@ android {
         applicationId = "com.user1.kadr"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
-        versionName = "0.5.0-flashfix"
+        versionCode = 6
+        versionName = "0.6.0-guide"
+
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
+    }
+
+    androidResources {
+        noCompress += "tflite"
     }
 
     buildTypes {
@@ -45,4 +53,5 @@ dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("androidx.exifinterface:exifinterface:1.3.7")
+    implementation("com.google.mediapipe:tasks-vision:0.10.14")
 }

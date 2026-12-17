@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.graphics.SurfaceTexture
+import android.media.Image
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
@@ -41,6 +42,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -66,6 +68,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.exifinterface.media.ExifInterface
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -76,30 +79,32 @@ private val Yellow = Color(0xFFFFD21E)
 private val MutedText = Color(0xFFB4B4B8)
 
 /**
- * Вариант зума: какая физическая камера и какой цифровой кроп внутри неё.
+ * Вариант зума: физическая камера + цифровой кроп внутри неё.
  * cameraId: "4" — ультравайд 15 мм, "2" — основа 24 мм, "3" — телевик 70 мм, "1" — фронтальная.
+ * eff — эффективный зум относительно основной камеры (для подсказок наводчика).
  */
 private data class ZoomChoice(
     val label: String,
     val cameraId: String,
     val factor: Float,
+    val eff: Float,
     val eqText: String,
     val back: Boolean
 )
 
 private val BackChoices = listOf(
-    ZoomChoice("0.6x", "4", 1.0f, "15 мм", true),
-    ZoomChoice("1x", "2", 1.0f, "24 мм", true),
-    ZoomChoice("2x", "2", 2.0f, "24 мм", true),
-    ZoomChoice("3x", "3", 1.0f, "70 мм", true),
-    ZoomChoice("6x", "3", 2.0f, "70 мм", true),
-    ZoomChoice("10x", "3", 3.37f, "70 мм", true)
+    ZoomChoice("0.6x", "4", 1.0f, 0.65f, "15 мм", true),
+    ZoomChoice("1x", "2", 1.0f, 1.0f, "24 мм", true),
+    ZoomChoice("2x", "2", 2.0f, 2.0f, "24 мм", true),
+    ZoomChoice("3x", "3", 1.0f, 2.97f, "70 мм", true),
+    ZoomChoice("6x", "3", 2.0f, 6.0f, "70 мм", true),
+    ZoomChoice("10x", "3", 3.37f, 10.0f, "70 мм", true)
 )
 
 private val FrontChoices = listOf(
-    ZoomChoice("1x", "1", 1.0f, "20 мм", false),
-    ZoomChoice("2x", "1", 2.0f, "20 мм", false),
-    ZoomChoice("4x", "1", 4.0f, "20 мм", false)
+    ZoomChoice("1x", "1", 1.0f, 1.0f, "20 мм", false),
+    ZoomChoice("2x", "1", 2.0f, 2.0f, "20 мм", false),
+    ZoomChoice("4x", "1", 4.0f, 4.0f, "20 мм", false)
 )
 
 @Composable
@@ -149,8 +154,27 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
         return
     }
 
-    val engine = remember { Camera2Engine(context) }
+    // --- Состояние ---
     var previewTexture by remember { mutableStateOf<SurfaceTexture?>(null) }
+    var choice by remember { mutableStateOf(BackChoices[1]) }
+    var opening by remember { mutableStateOf(false) }
+    var capturing by remember { mutableStateOf(false) }
+    var savedToast by remember { mutableStateOf(false) }
+    var infoLine by remember { mutableStateOf<String?>(null) }
+    var thumb by remember { mutableStateOf<ImageBitmap?>(null) }
+    var lastUri by remember { mutableStateOf<Uri?>(null) }
+    var bindError by remember { mutableStateOf<String?>(null) }
+    var flashOn by remember { mutableStateOf(false) }
+
+    var mode by remember { mutableStateOf(GuideMode.IDLE) }
+    var target by remember { mutableStateOf<TargetBox?>(null) }
+    var countdown by remember { mutableStateOf<Int?>(null) }
+    var detections by remember { mutableStateOf<List<DetBox>>(emptyList()) }
+    var scanJob by remember { mutableStateOf<Job?>(null) }
+    var autoJob by remember { mutableStateOf<Job?>(null) }
+
+    val engine = remember { Camera2Engine(context) }
+    val vision = remember { VisionEngine(context) { boxes -> detections = boxes } }
     val textureView = remember {
         TextureView(context).apply {
             surfaceTextureListener = object : TextureView.SurfaceTextureListener {
@@ -174,16 +198,6 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
         }
     }
 
-    var choice by remember { mutableStateOf(BackChoices[1]) }
-    var opening by remember { mutableStateOf(false) }
-    var capturing by remember { mutableStateOf(false) }
-    var savedToast by remember { mutableStateOf(false) }
-    var infoLine by remember { mutableStateOf<String?>(null) }
-    var thumb by remember { mutableStateOf<ImageBitmap?>(null) }
-    var lastUri by remember { mutableStateOf<Uri?>(null) }
-    var bindError by remember { mutableStateOf<String?>(null) }
-    var flashOn by remember { mutableStateOf(false) }
-
     val isBack = choice.back
     val choices = if (isBack) BackChoices else FrontChoices
 
@@ -191,9 +205,30 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
         view.keepScreenOn = true
         onDispose {
             view.keepScreenOn = false
+            try {
+                scanJob?.cancel()
+                autoJob?.cancel()
+            } catch (e: Throwable) {
+                // ignore
+            }
+            try {
+                vision.close()
+            } catch (e: Throwable) {
+                // ignore
+            }
             engine.shutdown()
         }
     }
+
+    // Кадры для детектора берём только когда идёт скан/наводка
+    val frameListener = { img: Image ->
+        if (mode == GuideMode.IDLE || mode == GuideMode.CAPTURING) {
+            img.close()
+        } else {
+            vision.analyze(img, engine.frameRotation)
+        }
+    }
+    SideEffect { engine.setFrameListener(frameListener) }
 
     // Последний снимок для миниатюры галереи
     LaunchedEffect(Unit) {
@@ -217,7 +252,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
         }
     }
 
-    // Открытие камеры при смене объектива (или когда появилась поверхность превью)
+    // Открытие камеры при смене объектива
     LaunchedEffect(previewTexture, choice.cameraId) {
         val st = previewTexture ?: return@LaunchedEffect
         opening = true
@@ -227,41 +262,134 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
         if (!ok) bindError = engine.lastError ?: "камера не открылась"
     }
 
+    suspend fun doCapture() {
+        try {
+            val bytes = engine.captureJpeg(flashOn && choice.cameraId == "2")
+            val uri = withContext(Dispatchers.IO) { engine.saveJpeg(bytes) }
+            if (uri != null) {
+                lastUri = uri
+                savedToast = true
+                val info = withContext(Dispatchers.IO) { readShotInfo(context, uri) }
+                val bmp = withContext(Dispatchers.IO) { loadThumb(context, uri) }
+                infoLine = info
+                if (bmp != null) thumb = bmp
+            } else {
+                infoLine = "Не удалось сохранить снимок"
+            }
+        } catch (e: Throwable) {
+            infoLine = "Ошибка съёмки: ${e.message ?: e.javaClass.simpleName}"
+        }
+    }
+
+    fun resetGuide() {
+        scanJob?.cancel()
+        scanJob = null
+        autoJob?.cancel()
+        autoJob = null
+        countdown = null
+        target = null
+        mode = GuideMode.IDLE
+        detections = emptyList()
+    }
+
+    fun startScan() {
+        if (opening || capturing) return
+        val initErr = vision.initError
+        if (initErr != null) {
+            infoLine = "Детектор не загрузился: $initErr"
+            return
+        }
+        target = null
+        infoLine = null
+        mode = GuideMode.SCANNING
+        scanJob?.cancel()
+        scanJob = scope.launch {
+            for (n in 3 downTo 1) {
+                countdown = n
+                delay(750)
+            }
+            countdown = null
+            val subject = pickSubject(detections)
+            if (subject == null) {
+                infoLine = "Не нашёл объект — наведи на что-то знакомое (человек, машина, кот…) и попробуй снова"
+                mode = GuideMode.IDLE
+                return@launch
+            }
+            target = buildTarget(subject)
+            mode = GuideMode.GUIDING
+        }
+    }
+
+    fun cancelScan() {
+        resetGuide()
+    }
+
     fun selectChoice(c: ZoomChoice) {
         if (opening || capturing) return
         val prev = choice
         choice = c
-        if (c.cameraId == prev.cameraId) {
+        if (c.cameraId != prev.cameraId) {
+            detections = emptyList()
+        } else {
             engine.setZoom(c.factor)
         }
     }
 
-    fun takePhoto() {
+    fun manualCapture() {
         if (capturing || opening) return
+        if (mode == GuideMode.SCANNING) return
+        resetGuide()
         capturing = true
         scope.launch {
-            try {
-                val bytes = engine.captureJpeg(flashOn && isBack)
-                val uri = withContext(Dispatchers.IO) { engine.saveJpeg(bytes) }
-                if (uri != null) {
-                    lastUri = uri
-                    savedToast = true
-                    val info = withContext(Dispatchers.IO) { readShotInfo(context, uri) }
-                    val bmp = withContext(Dispatchers.IO) { loadThumb(context, uri) }
-                    infoLine = info
-                    if (bmp != null) thumb = bmp
-                } else {
-                    infoLine = "Не удалось сохранить снимок"
+            doCapture()
+            capturing = false
+        }
+    }
+
+    // Оценка наводки (пересчитывается при каждом обновлении детекций)
+    val guide: GuideEval? = if ((mode == GuideMode.GUIDING || mode == GuideMode.READY) && target != null) {
+        val t = target!!
+        val pillsInfo = choices.map { PillInfo(it.label, it.eff) }
+        evaluateGuidance(detections, t, pillsInfo, choice.label)
+    } else null
+    val readyNow = guide?.ready == true
+
+    // Переходы GUIDING <-> READY и авто-спуск
+    LaunchedEffect(mode, readyNow) {
+        if (mode == GuideMode.GUIDING && readyNow) {
+            mode = GuideMode.READY
+        } else if (mode == GuideMode.READY && !readyNow) {
+            mode = GuideMode.GUIDING
+            autoJob?.cancel()
+            autoJob = null
+        } else if (mode == GuideMode.READY && readyNow && autoJob == null) {
+            autoJob = scope.launch {
+                delay(450)
+                autoJob = null
+                if (mode == GuideMode.READY) {
+                    mode = GuideMode.CAPTURING
+                    capturing = true
+                    doCapture()
+                    capturing = false
+                    target = null
+                    detections = emptyList()
+                    countdown = null
+                    mode = GuideMode.IDLE
                 }
-            } catch (e: Throwable) {
-                infoLine = "Ошибка съёмки: ${e.message ?: e.javaClass.simpleName}"
-            } finally {
-                capturing = false
             }
         }
     }
 
-    val helperText = infoLine ?: DEFAULT_HELPER
+    val helperText = when (mode) {
+        GuideMode.SCANNING -> "Ищу кадр…"
+        GuideMode.GUIDING -> guide?.tip ?: "Наведись на ${target?.ru ?: "объект"}"
+        GuideMode.READY -> "Готово — держи ровно…"
+        GuideMode.CAPTURING -> "Снимаю…"
+        GuideMode.IDLE -> infoLine ?: DEFAULT_HELPER
+    }
+    val hintZoomLabel = if (mode == GuideMode.GUIDING) {
+        guide?.zoomInLabel ?: guide?.zoomOutLabel
+    } else null
 
     Column(
         modifier = Modifier
@@ -342,10 +470,19 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                 drawLine(c, Offset(cx, cy + gap), Offset(cx, cy + gap + tick), sw)
             }
 
+            // Оверлей наводчика: отсчёт, рамка, подпись
+            GuideOverlay(
+                mode = mode,
+                target = target,
+                guide = guide,
+                countdown = countdown,
+                modifier = Modifier.fillMaxSize()
+            )
+
             // Отладочный чип: выбранный объектив
             Text(
                 text = "${choice.label} · cam ${choice.cameraId} · ${choice.eqText}" +
-                    (if (chooseIsDigital(choice)) " (цифра)" else " (оптика)"),
+                    (if (choice.factor > 1.001f) " (цифра)" else " (оптика)"),
                 color = Color.White.copy(alpha = 0.75f),
                 fontSize = 10.sp,
                 fontFamily = FontFamily.Monospace,
@@ -406,18 +543,20 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
             ) {
                 choices.forEach { c ->
                     val selected = c.label == choice.label
+                    val hint = hintZoomLabel == c.label
                     Box(
                         modifier = Modifier
                             .size(38.dp)
                             .clip(CircleShape)
+                            .then(if (hint) Modifier.border(1.5.dp, Yellow, CircleShape) else Modifier)
                             .clickable { selectChoice(c) },
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
                             text = c.label,
-                            color = if (selected) Yellow else Color.White,
+                            color = if (selected || hint) Yellow else Color.White,
                             fontSize = 14.sp,
-                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                            fontWeight = if (selected || hint) FontWeight.Bold else FontWeight.Medium
                         )
                     }
                 }
@@ -434,6 +573,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                         .clip(CircleShape)
                         .clickable {
                             if (opening || capturing) return@clickable
+                            resetGuide()
                             if (isBack) {
                                 choice = FrontChoices[0]
                             } else {
@@ -454,6 +594,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
             fontSize = 13.sp,
             lineHeight = 17.sp,
             textAlign = TextAlign.Center,
+            minLines = 2,
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(top = 8.dp, start = 20.dp, end = 20.dp)
@@ -474,7 +615,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
 
         Spacer(modifier = Modifier.weight(1f))
 
-        // Нижний ряд: галерея, затвор, ✦
+        // Нижний ряд: галерея, затвор, ✦ / ✕
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -527,7 +668,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                     .clip(CircleShape)
                     .alpha(if (capturing || opening) 0.55f else 1f)
                     .border(3.dp, if (capturing) Yellow else Color.White, CircleShape)
-                    .clickable { takePhoto() },
+                    .clickable { manualCapture() },
                 contentAlignment = Alignment.Center
             ) {
                 Box(
@@ -538,22 +679,28 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                 )
             }
 
-            // ✦ Скан (пока заглушка)
+            // ✦ Скан / ✕ Отмена
+            val guideActive = mode == GuideMode.SCANNING || mode == GuideMode.GUIDING || mode == GuideMode.READY
             Box(
                 modifier = Modifier
                     .size(56.dp)
                     .clip(CircleShape)
-                    .background(Yellow.copy(alpha = 0.16f))
-                    .clickable { infoLine = "✦ Скан и наводка — следующий шаг" },
+                    .alpha(if (mode == GuideMode.CAPTURING) 0.5f else 1f)
+                    .background(if (guideActive) Color(0xFF2A2A2E) else Yellow.copy(alpha = 0.16f))
+                    .clickable(enabled = mode != GuideMode.CAPTURING) {
+                        if (mode == GuideMode.IDLE) startScan() else cancelScan()
+                    },
                 contentAlignment = Alignment.Center
             ) {
-                SparkleIcon(color = Yellow, size = 26.dp)
+                if (guideActive) {
+                    Text("✕", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                } else {
+                    SparkleIcon(color = Yellow, size = 26.dp)
+                }
             }
         }
     }
 }
-
-private fun chooseIsDigital(c: ZoomChoice): Boolean = c.factor > 1.001f
 
 private fun parseRational(s: String?): Float? {
     if (s.isNullOrBlank()) return null
