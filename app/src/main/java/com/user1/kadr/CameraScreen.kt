@@ -151,11 +151,6 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
         return
     }
 
-    DisposableEffect(Unit) {
-        view.keepScreenOn = true
-        onDispose { view.keepScreenOn = false }
-    }
-
     var lensFacing by remember { mutableIntStateOf(CameraSelector.LENS_FACING_BACK) }
     val previewView = remember {
         PreviewView(context).apply {
@@ -163,6 +158,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
             implementationMode = PreviewView.ImplementationMode.COMPATIBLE
         }
     }
+    var providerRef by remember { mutableStateOf<ProcessCameraProvider?>(null) }
     var camera by remember { mutableStateOf<Camera?>(null) }
     var imageCapture by remember { mutableStateOf<ImageCapture?>(null) }
     var zoom by remember { mutableStateOf(ZoomInfo()) }
@@ -170,27 +166,26 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
     var capturing by remember { mutableStateOf(false) }
     var savedToast by remember { mutableStateOf(false) }
     var infoLine by remember { mutableStateOf<String?>(null) }
-    var lensTestText by remember { mutableStateOf<String?>(null) }
-    var lensTestDone by remember { mutableStateOf(false) }
     var thumb by remember { mutableStateOf<ImageBitmap?>(null) }
     var lastUri by remember { mutableStateOf<Uri?>(null) }
     var bindError by remember { mutableStateOf<String?>(null) }
 
-    val isBack = lensFacing == CameraSelector.LENS_FACING_BACK
-
-    // 1. Пробуем открыть скрытые физические камеры (до привязки CameraX).
-    LaunchedEffect(Unit) {
-        lensTestText = withContext(Dispatchers.IO) {
+    // Держим экран включённым; при уходе с экрана камеры освобождаем камеру.
+    DisposableEffect(Unit) {
+        view.keepScreenOn = true
+        onDispose {
+            view.keepScreenOn = false
             try {
-                DirectCameraTest.run(context, listOf("2", "3", "4"))
+                providerRef?.unbindAll()
             } catch (e: Throwable) {
-                ""
+                // ignore
             }
         }
-        lensTestDone = true
     }
 
-    // 2. Последний снимок для миниатюры галереи.
+    val isBack = lensFacing == CameraSelector.LENS_FACING_BACK
+
+    // 1. Последний снимок для миниатюры галереи.
     LaunchedEffect(Unit) {
         val uri = withContext(Dispatchers.IO) { findLatestSaved(context) }
         if (uri != null) {
@@ -208,25 +203,18 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
     }
     LaunchedEffect(infoLine) {
         if (infoLine != null) {
-            delay(7000)
+            delay(15000)
             infoLine = null
         }
     }
-    LaunchedEffect(lensTestText) {
-        if (!lensTestText.isNullOrEmpty()) {
-            delay(10000)
-            lensTestText = null
-        }
-    }
-
-    // 4. Привязка камеры.
-    LaunchedEffect(previewView, lensFacing, lensTestDone) {
+    // 3. Привязка камеры.
+    LaunchedEffect(previewView, lensFacing) {
         val pv = previewView
-        if (!lensTestDone) return@LaunchedEffect
         bindError = null
         try {
             val executor = ContextCompat.getMainExecutor(context)
             val provider = ProcessCameraProvider.getInstance(context).awaitResult(executor)
+            providerRef = provider
             val preview = Preview.Builder()
                 .setTargetAspectRatio(AspectRatio.RATIO_4_3)
                 .build()
@@ -332,7 +320,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
             .map { r -> ZoomPill(pillLabel(r), r) }
     }
 
-    val helperText = infoLine ?: lensTestText?.takeIf { it.isNotEmpty() } ?: DEFAULT_HELPER
+    val helperText = infoLine ?: DEFAULT_HELPER
 
     Column(
         modifier = Modifier
