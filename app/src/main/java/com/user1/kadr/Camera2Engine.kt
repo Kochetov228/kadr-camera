@@ -37,9 +37,9 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Камера на чистом Camera2 с прямым доступом к физическим камерам vivo:
- *   "4" — ультравайд (15.4 мм), "2" — основная (23.6 мм), "3" — телевик (70.2 мм), "1" — фронтальная.
- * Цифровой зум внутри объектива — через SCALER_CROP_REGION (превью и снимок зумятся одинаково).
+ * РљР°РјРµСЂР° РЅР° С‡РёСЃС‚РѕРј Camera2 СЃ РїСЂСЏРјС‹Рј РґРѕСЃС‚СѓРїРѕРј Рє С„РёР·РёС‡РµСЃРєРёРј РєР°РјРµСЂР°Рј vivo:
+ *   "4" вЂ” СѓР»СЊС‚СЂР°РІР°Р№Рґ (15.4 РјРј), "2" вЂ” РѕСЃРЅРѕРІРЅР°СЏ (23.6 РјРј), "3" вЂ” С‚РµР»РµРІРёРє (70.2 РјРј), "1" вЂ” С„СЂРѕРЅС‚Р°Р»СЊРЅР°СЏ.
+ * Р¦РёС„СЂРѕРІРѕР№ Р·СѓРј РІРЅСѓС‚СЂРё РѕР±СЉРµРєС‚РёРІР° вЂ” С‡РµСЂРµР· SCALER_CROP_REGION (РїСЂРµРІСЊСЋ Рё СЃРЅРёРјРѕРє Р·СѓРјСЏС‚СЃСЏ РѕРґРёРЅР°РєРѕРІРѕ).
  */
 class Camera2Engine(private val context: Context) {
 
@@ -87,7 +87,7 @@ class Camera2Engine(private val context: Context) {
             }
 
             val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-                ?: throw IOException("нет карты потоков")
+                ?: throw IOException("РЅРµС‚ РєР°СЂС‚С‹ РїРѕС‚РѕРєРѕРІ")
             val jpegSizes = map.getOutputSizes(ImageFormat.JPEG)?.toList() ?: emptyList()
             jpegSize = jpegSizes
                 .filter { abs(it.width.toFloat() / it.height - 4f / 3f) < 0.02f }
@@ -155,8 +155,8 @@ class Camera2Engine(private val context: Context) {
     }
 
     suspend fun captureJpeg(flash: Boolean): ByteArray {
-        // Для вспышки сначала обязательно прогоняем precapture (замер экспозиции со вспышкой),
-        // иначе кадр получается тёмным: AE считает, что вспышка сработает, а её нет.
+        // Р”Р»СЏ РІСЃРїС‹С€РєРё СЃРЅР°С‡Р°Р»Р° РѕР±СЏР·Р°С‚РµР»СЊРЅРѕ РїСЂРѕРіРѕРЅСЏРµРј precapture (Р·Р°РјРµСЂ СЌРєСЃРїРѕР·РёС†РёРё СЃРѕ РІСЃРїС‹С€РєРѕР№),
+        // РёРЅР°С‡Рµ РєР°РґСЂ РїРѕР»СѓС‡Р°РµС‚СЃСЏ С‚С‘РјРЅС‹Рј: AE СЃС‡РёС‚Р°РµС‚, С‡С‚Рѕ РІСЃРїС‹С€РєР° СЃСЂР°Р±РѕС‚Р°РµС‚, Р° РµС‘ РЅРµС‚.
         var useFlash = flash && hasFlash && facing == CameraCharacteristics.LENS_FACING_BACK
         if (useFlash) {
             useFlash = runPrecapture()
@@ -169,9 +169,9 @@ class Camera2Engine(private val context: Context) {
     }
 
     private suspend fun doCapture(useFlash: Boolean): ByteArray {
-        val dev = device ?: throw IOException("камера не открыта")
-        val sess = session ?: throw IOException("сессия не готова")
-        val reader = jpegReader ?: throw IOException("нет приёмника кадров")
+        val dev = device ?: throw IOException("РєР°РјРµСЂР° РЅРµ РѕС‚РєСЂС‹С‚Р°")
+        val sess = session ?: throw IOException("СЃРµСЃСЃРёСЏ РЅРµ РіРѕС‚РѕРІР°")
+        val reader = jpegReader ?: throw IOException("РЅРµС‚ РїСЂРёС‘РјРЅРёРєР° РєР°РґСЂРѕРІ")
         return suspendCancellableCoroutine<ByteArray> { cont ->
             reader.setOnImageAvailableListener({ r ->
                 try {
@@ -216,7 +216,7 @@ class Camera2Engine(private val context: Context) {
                     failure: CaptureFailure
                 ) {
                     if (cont.isActive) {
-                        cont.resumeWithException(IOException("снимок не удался (код ${failure.reason})"))
+                        cont.resumeWithException(IOException("СЃРЅРёРјРѕРє РЅРµ СѓРґР°Р»СЃСЏ (РєРѕРґ ${failure.reason})"))
                     }
                 }
             }
@@ -297,7 +297,7 @@ class Camera2Engine(private val context: Context) {
         val h = activeArray.height()
         val cw = (w / f).roundToInt().coerceIn(16, w)
         val ch = (h / f).roundToInt().coerceIn(16, h)
-        // сохраняем соотношение сторон 4:3 у кропа
+        // СЃРѕС…СЂР°РЅСЏРµРј СЃРѕРѕС‚РЅРѕС€РµРЅРёРµ СЃС‚РѕСЂРѕРЅ 4:3 Сѓ РєСЂРѕРїР°
         val cw2 = min(cw, (ch * 4f / 3f).roundToInt())
         val ch2 = (cw2 * 3f / 4f).roundToInt()
         val left = activeArray.left + (w - cw2) / 2
@@ -306,9 +306,9 @@ class Camera2Engine(private val context: Context) {
     }
 
     /**
-     * Precapture-последовательность перед снимком со вспышкой:
-     * шлём триггер START и ждём, пока AE перейдёт в состояние, готовое к вспышке.
-     * Возвращает true, если вспышка готова; при таймауте/ошибке — false (снимаем без неё, чтобы не было темноты).
+     * Precapture-РїРѕСЃР»РµРґРѕРІР°С‚РµР»СЊРЅРѕСЃС‚СЊ РїРµСЂРµРґ СЃРЅРёРјРєРѕРј СЃРѕ РІСЃРїС‹С€РєРѕР№:
+     * С€Р»С‘Рј С‚СЂРёРіРіРµСЂ START Рё Р¶РґС‘Рј, РїРѕРєР° AE РїРµСЂРµР№РґС‘С‚ РІ СЃРѕСЃС‚РѕСЏРЅРёРµ, РіРѕС‚РѕРІРѕРµ Рє РІСЃРїС‹С€РєРµ.
+     * Р’РѕР·РІСЂР°С‰Р°РµС‚ true, РµСЃР»Рё РІСЃРїС‹С€РєР° РіРѕС‚РѕРІР°; РїСЂРё С‚Р°Р№РјР°СѓС‚Рµ/РѕС€РёР±РєРµ вЂ” false (СЃРЅРёРјР°РµРј Р±РµР· РЅРµС‘, С‡С‚РѕР±С‹ РЅРµ Р±С‹Р»Рѕ С‚РµРјРЅРѕС‚С‹).
      */
     private suspend fun runPrecapture(): Boolean {
         val dev = device ?: return false
@@ -346,7 +346,7 @@ class Camera2Engine(private val context: Context) {
                     ) {
                         val aeState = result.get(CaptureResult.CONTROL_AE_STATE)
                         if (aeState == null ||
-                            aeState == CaptureResult.CONTROL_AE_STATE_PRECONVERGED ||
+                            aeState == CaptureResult.CONTROL_AE_STATE_PRECAPTURE ||
                             aeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED ||
                             aeState == CaptureResult.CONTROL_AE_STATE_CONVERGED
                         ) {
@@ -370,7 +370,7 @@ class Camera2Engine(private val context: Context) {
             }
         } ?: false
 
-        // Убираем триггер, оставляя режим вспышки для самого кадра.
+        // РЈР±РёСЂР°РµРј С‚СЂРёРіРіРµСЂ, РѕСЃС‚Р°РІР»СЏСЏ СЂРµР¶РёРј РІСЃРїС‹С€РєРё РґР»СЏ СЃР°РјРѕРіРѕ РєР°РґСЂР°.
         try {
             preBuilder.set(
                 CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
@@ -394,8 +394,8 @@ class Camera2Engine(private val context: Context) {
     }
 
     private fun jpegOrientation(): Int {
-        // Для задней камеры (сенсор 90°) и фронтальной (270°) в портретной ориентации
-        // нужный поворот JPEG совпадает с SENSOR_ORIENTATION.
+        // Р”Р»СЏ Р·Р°РґРЅРµР№ РєР°РјРµСЂС‹ (СЃРµРЅСЃРѕСЂ 90В°) Рё С„СЂРѕРЅС‚Р°Р»СЊРЅРѕР№ (270В°) РІ РїРѕСЂС‚СЂРµС‚РЅРѕР№ РѕСЂРёРµРЅС‚Р°С†РёРё
+        // РЅСѓР¶РЅС‹Р№ РїРѕРІРѕСЂРѕС‚ JPEG СЃРѕРІРїР°РґР°РµС‚ СЃ SENSOR_ORIENTATION.
         return sensorOrientation
     }
 
@@ -410,12 +410,12 @@ class Camera2Engine(private val context: Context) {
 
                     override fun onDisconnected(camera: CameraDevice) {
                         camera.close()
-                        if (cont.isActive) cont.resumeWithException(IOException("камера отключилась"))
+                        if (cont.isActive) cont.resumeWithException(IOException("РєР°РјРµСЂР° РѕС‚РєР»СЋС‡РёР»Р°СЃСЊ"))
                     }
 
                     override fun onError(camera: CameraDevice, error: Int) {
                         camera.close()
-                        if (cont.isActive) cont.resumeWithException(IOException("камера не открылась (ошибка $error)"))
+                        if (cont.isActive) cont.resumeWithException(IOException("РєР°РјРµСЂР° РЅРµ РѕС‚РєСЂС‹Р»Р°СЃСЊ (РѕС€РёР±РєР° $error)"))
                     }
                 }, handler)
             } catch (e: Throwable) {
@@ -433,7 +433,7 @@ class Camera2Engine(private val context: Context) {
                     }
 
                     override fun onConfigureFailed(session: CameraCaptureSession) {
-                        if (cont.isActive) cont.resumeWithException(IOException("сессия камеры не сконфигурировалась"))
+                        if (cont.isActive) cont.resumeWithException(IOException("СЃРµСЃСЃРёСЏ РєР°РјРµСЂС‹ РЅРµ СЃРєРѕРЅС„РёРіСѓСЂРёСЂРѕРІР°Р»Р°СЃСЊ"))
                     }
                 }, handler)
             } catch (e: Throwable) {
