@@ -5,6 +5,7 @@ import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.SurfaceTexture
 import android.media.Image
@@ -19,6 +20,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -37,6 +39,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -56,6 +59,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
@@ -67,11 +71,14 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.exifinterface.media.ExifInterface
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileOutputStream
 import java.util.Locale
 
 private const val DEFAULT_HELPER = "Нажми ✦, чтобы найти кадр"
@@ -167,14 +174,25 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
     var flashOn by remember { mutableStateOf(false) }
 
     var mode by remember { mutableStateOf(GuideMode.IDLE) }
-    var target by remember { mutableStateOf<TargetBox?>(null) }
+    var plan by remember { mutableStateOf<AiPlan?>(null) }
+    var isolated by remember { mutableStateOf(false) }
     var countdown by remember { mutableStateOf<Int?>(null) }
     var detections by remember { mutableStateOf<List<DetBox>>(emptyList()) }
     var scanJob by remember { mutableStateOf<Job?>(null) }
     var autoJob by remember { mutableStateOf<Job?>(null) }
 
+    // Диалог скачивания ИИ-модели
+    var modelDialogVisible by remember { mutableStateOf(false) }
+    var downloading by remember { mutableStateOf(false) }
+    var dlProgress by remember { mutableStateOf(0f) }
+    var dlDone by remember { mutableStateOf(0L) }
+    var dlTotal by remember { mutableStateOf(0L) }
+    var downloadError by remember { mutableStateOf<String?>(null) }
+    var downloadJob by remember { mutableStateOf<Job?>(null) }
+
     val engine = remember { Camera2Engine(context) }
     val vision = remember { VisionEngine(context) { boxes -> detections = boxes } }
+    val taste = remember { TasteEngine(context) }
     val textureView = remember {
         TextureView(context).apply {
             surfaceTextureListener = object : TextureView.SurfaceTextureListener {
@@ -208,6 +226,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
             try {
                 scanJob?.cancel()
                 autoJob?.cancel()
+                downloadJob?.cancel()
             } catch (e: Throwable) {
                 // ignore
             }
@@ -216,16 +235,21 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
             } catch (e: Throwable) {
                 // ignore
             }
+            try {
+                taste.close()
+            } catch (e: Throwable) {
+                // ignore
+            }
             engine.shutdown()
         }
     }
 
-    // Кадры для детектора берём только когда идёт скан/наводка
+    // Кадры для детектора берём только когда идёт наводка
     val frameListener = { img: Image ->
-        if (mode == GuideMode.IDLE || mode == GuideMode.CAPTURING) {
-            img.close()
-        } else {
+        if (mode == GuideMode.GUIDING || mode == GuideMode.READY) {
             vision.analyze(img, engine.frameRotation)
+        } else {
+            img.close()
         }
     }
     SideEffect { engine.setFrameListener(frameListener) }
@@ -236,6 +260,19 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
         if (uri != null) {
             lastUri = uri
             thumb = withContext(Dispatchers.IO) { loadThumb(context, uri) }
+        }
+    }
+
+    // Если ИИ-модель уже скачана — заранее грузим её в фоне
+    LaunchedEffect(Unit) {
+        if (taste.isModelPresent() && !taste.isReady()) {
+            withContext(Dispatchers.IO) {
+                try {
+                    taste.ensureLoaded()
+                } catch (e: Throwable) {
+                    // покажем ошибку при скане
+                }
+            }
         }
     }
 
@@ -287,21 +324,89 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
         autoJob?.cancel()
         autoJob = null
         countdown = null
-        target = null
+        plan = null
+        isolated = false
         mode = GuideMode.IDLE
         detections = emptyList()
     }
 
-    fun startScan() {
-        if (opening || capturing) return
-        val initErr = vision.initError
-        if (initErr != null) {
-            infoLine = "Детектор не загрузился: $initErr"
-            return
-        }
-        target = null
+    /** Умный скан: локальная VLM выбирает сюжет, кроп, зум и совет. */
+    fun startAiScan() {
+        if (opening || capturing || mode == GuideMode.SCANNING) return
         infoLine = null
+        plan = null
+        isolated = false
+        detections = emptyList()
         mode = GuideMode.SCANNING
+        countdown = 3
+        val scanEffAtStart = choice.eff
+        scanJob?.cancel()
+        scanJob = scope.launch {
+            // 1. Кадр текущего видоискателя (портретный, как на экране)
+            val frame = textureView.getBitmap(480, 640)
+            if (frame == null) {
+                countdown = null
+                infoLine = "Кадр не готов — попробуй ещё раз"
+                mode = GuideMode.IDLE
+                return@launch
+            }
+            val imagePath = File(context.cacheDir, "kadr_scan.jpg").absolutePath
+            try {
+                withContext(Dispatchers.IO) {
+                    FileOutputStream(imagePath).use { out ->
+                        frame.compress(Bitmap.CompressFormat.JPEG, 88, out)
+                    }
+                }
+            } catch (e: Throwable) {
+                countdown = null
+                infoLine = "Не смог сохранить кадр для ИИ"
+                mode = GuideMode.IDLE
+                return@launch
+            }
+            // 2. Пока ИИ думает — крутим отсчёт 3-2-1
+            val ticker = launch {
+                var n = 0
+                while (true) {
+                    countdown = 3 - (n % 3)
+                    n++
+                    delay(700)
+                }
+            }
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    taste.ensureLoaded()
+                    taste.analyze(imagePath, scanEffAtStart)
+                }
+                ticker.cancel()
+                countdown = null
+                if (mode != GuideMode.SCANNING) return@launch
+                plan = result
+                isolated = false
+                mode = GuideMode.GUIDING
+            } catch (e: CancellationException) {
+                ticker.cancel()
+                countdown = null
+                throw e
+            } catch (e: Throwable) {
+                ticker.cancel()
+                countdown = null
+                if (mode == GuideMode.SCANNING) {
+                    infoLine = "ИИ не смог: ${e.message ?: e.javaClass.simpleName}"
+                    mode = GuideMode.IDLE
+                }
+            }
+        }
+    }
+
+    /** Быстрый скан без ИИ (детектор объектов): выбирает самый уверенный/крупный объект. */
+    fun startQuickScan() {
+        if (opening || capturing) return
+        infoLine = null
+        plan = null
+        isolated = false
+        detections = emptyList()
+        mode = GuideMode.SCANNING
+        countdown = 3
         scanJob?.cancel()
         scanJob = scope.launch {
             for (n in 3 downTo 1) {
@@ -309,14 +414,61 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                 delay(750)
             }
             countdown = null
+            if (mode != GuideMode.SCANNING) return@launch
             val subject = pickSubject(detections)
             if (subject == null) {
-                infoLine = "Не нашёл объект — наведи на что-то знакомое (человек, машина, кот…) и попробуй снова"
+                infoLine = "Не нашёл объект — наведи на что-то знакомое и попробуй снова"
                 mode = GuideMode.IDLE
                 return@launch
             }
-            target = buildTarget(subject)
+            val crop = buildTarget(subject)
+            plan = AiPlan(
+                subject = subject.ru,
+                short = subject.ru,
+                coco = subject.label,
+                crop = crop,
+                zoom = (1f / maxOf(crop.w, crop.h)).coerceAtLeast(1f),
+                tip = "найди ${subject.ru} и сними красиво",
+                scanEff = choice.eff
+            )
             mode = GuideMode.GUIDING
+        }
+    }
+
+    fun startScan() {
+        if (opening || capturing) return
+        if (!taste.isModelPresent()) {
+            downloadError = null
+            modelDialogVisible = true
+            return
+        }
+        startAiScan()
+    }
+
+    fun startDownload() {
+        if (downloadJob?.isActive == true) return
+        downloadError = null
+        downloading = true
+        dlProgress = 0f
+        dlDone = 0L
+        dlTotal = 0L
+        downloadJob = scope.launch {
+            try {
+                taste.downloadModel { frac, done, total ->
+                    dlProgress = frac
+                    dlDone = done
+                    dlTotal = total
+                }
+                downloading = false
+                modelDialogVisible = false
+                startAiScan()
+            } catch (e: CancellationException) {
+                downloading = false
+                throw e
+            } catch (e: Throwable) {
+                downloading = false
+                downloadError = e.message ?: e.javaClass.simpleName
+            }
         }
     }
 
@@ -333,6 +485,10 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
         } else {
             engine.setZoom(c.factor)
         }
+        val p = plan
+        if (p != null && (mode == GuideMode.GUIDING || mode == GuideMode.READY)) {
+            isolated = c.eff > p.scanEff + 0.03f
+        }
     }
 
     fun manualCapture() {
@@ -346,11 +502,17 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
         }
     }
 
-    // Оценка наводки (пересчитывается при каждом обновлении детекций)
-    val guide: GuideEval? = if ((mode == GuideMode.GUIDING || mode == GuideMode.READY) && target != null) {
-        val t = target!!
-        val pillsInfo = choices.map { PillInfo(it.label, it.eff) }
-        evaluateGuidance(detections, t, pillsInfo, choice.label)
+    // --- Оценка наводки ---
+    val p = plan
+    val guiding = (mode == GuideMode.GUIDING || mode == GuideMode.READY) && p != null
+    val pillsInfo = choices.map { PillInfo(it.label, it.eff) }
+    val live: DetBox? = if (guiding && p != null) {
+        if (isolated) chooseLive(detections, p.coco, 0.5f, 0.5f)
+        else chooseLive(detections, p.coco, p.crop.cx, p.crop.cy)
+    } else null
+    val guide: GuideEval? = if (guiding && p != null) {
+        if (isolated) evaluateAiIsolated(p, pillsInfo, choice.label, live)
+        else evaluateAiFrame(p, pillsInfo, choice.label, live)
     } else null
     val readyNow = guide?.ready == true
 
@@ -371,7 +533,8 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                     capturing = true
                     doCapture()
                     capturing = false
-                    target = null
+                    plan = null
+                    isolated = false
                     detections = emptyList()
                     countdown = null
                     mode = GuideMode.IDLE
@@ -382,324 +545,437 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
 
     val helperText = when (mode) {
         GuideMode.SCANNING -> "Ищу кадр…"
-        GuideMode.GUIDING -> guide?.tip ?: "Наведись на ${target?.ru ?: "объект"}"
+        GuideMode.GUIDING -> guide?.tip ?: p?.tip ?: "Наведись на объект"
         GuideMode.READY -> "Готово — держи ровно…"
         GuideMode.CAPTURING -> "Снимаю…"
         GuideMode.IDLE -> infoLine ?: DEFAULT_HELPER
     }
-    val hintZoomLabel = if (mode == GuideMode.GUIDING) {
-        guide?.zoomInLabel ?: guide?.zoomOutLabel
-    } else null
+    val hintZoomLabel = if (mode == GuideMode.GUIDING) guide?.zoomHintLabel else null
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color.Black)
-            .statusBarsPadding()
-            .navigationBarsPadding()
-    ) {
-        // Верхняя панель
-        Row(
+    Box(modifier = Modifier.fillMaxSize()) {
+        Column(
             modifier = Modifier
-                .fillMaxWidth()
-                .height(44.dp)
-                .padding(horizontal = 14.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                AspectIcon()
-                Spacer(modifier = Modifier.width(6.dp))
-                Text("3:4", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Medium)
-                Spacer(modifier = Modifier.width(4.dp))
-                Text("⌄", color = Color.White.copy(alpha = 0.8f), fontSize = 14.sp)
-            }
-            Spacer(modifier = Modifier.weight(1f))
-            if (choice.cameraId == "2") {
-                Box(
-                    modifier = Modifier
-                        .size(38.dp)
-                        .clip(CircleShape)
-                        .clickable { flashOn = !flashOn },
-                    contentAlignment = Alignment.Center
-                ) {
-                    FlashIcon(on = flashOn)
-                }
-            }
-            Box(
-                modifier = Modifier
-                    .size(38.dp)
-                    .clip(CircleShape)
-                    .clickable { onOpenProbe() },
-                contentAlignment = Alignment.Center
-            ) {
-                Text("•••", color = Color.White.copy(alpha = 0.9f), fontSize = 16.sp, fontWeight = FontWeight.Bold)
-            }
-        }
-
-        // Видоискатель 3:4
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .aspectRatio(0.75f)
+                .fillMaxSize()
                 .background(Color.Black)
+                .statusBarsPadding()
+                .navigationBarsPadding()
         ) {
-            AndroidView(
-                factory = { textureView },
-                modifier = Modifier.fillMaxSize()
-            )
-
-            // Сетка и центр-засечки
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                val w = size.width
-                val h = size.height
-                val gridColor = Color.White.copy(alpha = 0.28f)
-                val sw = 0.8.dp.toPx()
-                drawLine(gridColor, Offset(w / 3f, 0f), Offset(w / 3f, h), sw)
-                drawLine(gridColor, Offset(w * 2f / 3f, 0f), Offset(w * 2f / 3f, h), sw)
-                drawLine(gridColor, Offset(0f, h / 3f), Offset(w, h / 3f), sw)
-                drawLine(gridColor, Offset(0f, h * 2f / 3f), Offset(w, h * 2f / 3f), sw)
-
-                val c = Color.White.copy(alpha = 0.45f)
-                val tick = 9.dp.toPx()
-                val gap = 6.dp.toPx()
-                val cx = w / 2f
-                val cy = h / 2f
-                drawLine(c, Offset(cx - gap - tick, cy), Offset(cx - gap, cy), sw)
-                drawLine(c, Offset(cx + gap, cy), Offset(cx + gap + tick, cy), sw)
-                drawLine(c, Offset(cx, cy - gap - tick), Offset(cx, cy - gap), sw)
-                drawLine(c, Offset(cx, cy + gap), Offset(cx, cy + gap + tick), sw)
-            }
-
-            // Оверлей наводчика: отсчёт, рамка, подпись
-            GuideOverlay(
-                mode = mode,
-                target = target,
-                guide = guide,
-                countdown = countdown,
-                modifier = Modifier.fillMaxSize()
-            )
-
-            // Отладочный чип: выбранный объектив
-            Text(
-                text = "${choice.label} · cam ${choice.cameraId} · ${choice.eqText}" +
-                    (if (choice.factor > 1.001f) " (цифра)" else " (оптика)"),
-                color = Color.White.copy(alpha = 0.75f),
-                fontSize = 10.sp,
-                fontFamily = FontFamily.Monospace,
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(10.dp)
-                    .background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(7.dp))
-                    .padding(horizontal = 7.dp, vertical = 3.dp)
-            )
-
-            if (opening) {
-                Text(
-                    text = "Открываю объектив…",
-                    color = Color.White,
-                    fontSize = 12.sp,
-                    modifier = Modifier
-                        .align(Alignment.Center)
-                        .background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
-                        .padding(horizontal = 12.dp, vertical = 7.dp)
-                )
-            }
-
-            if (bindError != null) {
-                Text(
-                    text = "Камера не открылась: $bindError",
-                    color = Color(0xFFFF9F0A),
-                    fontSize = 12.sp,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier
-                        .align(Alignment.Center)
-                        .padding(horizontal = 20.dp)
-                        .background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(8.dp))
-                        .padding(8.dp)
-                )
-            }
-
-            // Тост «Сохранено»
-            if (savedToast) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(bottom = 66.dp)
-                        .background(Color(0xFF1C1C1E).copy(alpha = 0.92f), RoundedCornerShape(50))
-                        .padding(horizontal = 14.dp, vertical = 7.dp)
-                ) {
-                    Text("✓ Сохранено в Кадр", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                }
-            }
-
-            // Пилюли зума + переключение камеры
+            // Верхняя панель
             Row(
                 modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 10.dp)
-                    .background(Color.Black.copy(alpha = 0.32f), RoundedCornerShape(50))
-                    .padding(horizontal = 4.dp, vertical = 3.dp),
+                    .fillMaxWidth()
+                    .height(44.dp)
+                    .padding(horizontal = 14.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                choices.forEach { c ->
-                    val selected = c.label == choice.label
-                    val hint = hintZoomLabel == c.label
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    AspectIcon()
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("3:4", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("⌄", color = Color.White.copy(alpha = 0.8f), fontSize = 14.sp)
+                }
+                Spacer(modifier = Modifier.weight(1f))
+                if (choice.cameraId == "2") {
                     Box(
                         modifier = Modifier
                             .size(38.dp)
                             .clip(CircleShape)
-                            .then(if (hint) Modifier.border(1.5.dp, Yellow, CircleShape) else Modifier)
-                            .clickable { selectChoice(c) },
+                            .clickable { flashOn = !flashOn },
                         contentAlignment = Alignment.Center
                     ) {
-                        Text(
-                            text = c.label,
-                            color = if (selected || hint) Yellow else Color.White,
-                            fontSize = 14.sp,
-                            fontWeight = if (selected || hint) FontWeight.Bold else FontWeight.Medium
-                        )
+                        FlashIcon(on = flashOn)
                     }
                 }
                 Box(
                     modifier = Modifier
-                        .padding(horizontal = 3.dp)
-                        .width(1.dp)
-                        .height(20.dp)
-                        .background(Color.White.copy(alpha = 0.22f))
-                )
-                Box(
-                    modifier = Modifier
                         .size(38.dp)
                         .clip(CircleShape)
+                        .clickable { onOpenProbe() },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("•••", color = Color.White.copy(alpha = 0.9f), fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+
+            // Видоискатель 3:4
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(0.75f)
+                    .background(Color.Black)
+            ) {
+                AndroidView(
+                    factory = { textureView },
+                    modifier = Modifier.fillMaxSize()
+                )
+
+                // Сетка и центр-засечки
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val w = size.width
+                    val h = size.height
+                    val gridColor = Color.White.copy(alpha = 0.28f)
+                    val sw = 0.8.dp.toPx()
+                    drawLine(gridColor, Offset(w / 3f, 0f), Offset(w / 3f, h), sw)
+                    drawLine(gridColor, Offset(w * 2f / 3f, 0f), Offset(w * 2f / 3f, h), sw)
+                    drawLine(gridColor, Offset(0f, h / 3f), Offset(w, h / 3f), sw)
+                    drawLine(gridColor, Offset(0f, h * 2f / 3f), Offset(w, h * 2f / 3f), sw)
+
+                    val c = Color.White.copy(alpha = 0.45f)
+                    val tick = 9.dp.toPx()
+                    val gap = 6.dp.toPx()
+                    val cx = w / 2f
+                    val cy = h / 2f
+                    drawLine(c, Offset(cx - gap - tick, cy), Offset(cx - gap, cy), sw)
+                    drawLine(c, Offset(cx + gap, cy), Offset(cx + gap + tick, cy), sw)
+                    drawLine(c, Offset(cx, cy - gap - tick), Offset(cx, cy - gap), sw)
+                    drawLine(c, Offset(cx, cy + gap), Offset(cx, cy + gap + tick), sw)
+                }
+
+                // Оверлей наводчика: отсчёт, рамка/верхняя пилюля, подпись
+                GuideOverlay(
+                    mode = mode,
+                    isolated = isolated,
+                    target = plan?.crop,
+                    subjectName = plan?.subject,
+                    guide = guide,
+                    countdown = countdown,
+                    modifier = Modifier.fillMaxSize()
+                )
+
+                // Отладочный чип: выбранный объектив (только в обычном режиме)
+                if (mode == GuideMode.IDLE) {
+                    Text(
+                        text = "${choice.label} · cam ${choice.cameraId} · ${choice.eqText}" +
+                            (if (choice.factor > 1.001f) " (цифра)" else " (оптика)"),
+                        color = Color.White.copy(alpha = 0.75f),
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(10.dp)
+                            .background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(7.dp))
+                            .padding(horizontal = 7.dp, vertical = 3.dp)
+                    )
+                }
+
+                if (opening) {
+                    Text(
+                        text = "Открываю объектив…",
+                        color = Color.White,
+                        fontSize = 12.sp,
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+                            .padding(horizontal = 12.dp, vertical = 7.dp)
+                    )
+                }
+
+                if (bindError != null) {
+                    Text(
+                        text = "Камера не открылась: $bindError",
+                        color = Color(0xFFFF9F0A),
+                        fontSize = 12.sp,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .padding(horizontal = 20.dp)
+                            .background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(8.dp))
+                            .padding(8.dp)
+                    )
+                }
+
+                // Тост «Сохранено»
+                if (savedToast) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 66.dp)
+                            .background(Color(0xFF1C1C1E).copy(alpha = 0.92f), RoundedCornerShape(50))
+                            .padding(horizontal = 14.dp, vertical = 7.dp)
+                    ) {
+                        Text("✓ Сохранено в Кадр", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                    }
+                }
+
+                // Пилюли зума + переключение камеры
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 10.dp)
+                        .background(Color.Black.copy(alpha = 0.32f), RoundedCornerShape(50))
+                        .padding(horizontal = 4.dp, vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    choices.forEach { c ->
+                        val selected = c.label == choice.label
+                        val hint = hintZoomLabel == c.label
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .then(if (hint) Modifier.border(1.5.dp, Yellow, CircleShape) else Modifier)
+                                .clickable { selectChoice(c) },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = c.label,
+                                color = if (selected || hint) Yellow else Color.White,
+                                fontSize = 14.sp,
+                                fontWeight = if (selected || hint) FontWeight.Bold else FontWeight.Medium
+                            )
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .padding(horizontal = 3.dp)
+                            .width(1.dp)
+                            .height(20.dp)
+                            .background(Color.White.copy(alpha = 0.22f))
+                    )
+                    Box(
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(CircleShape)
+                            .clickable {
+                                if (opening || capturing) return@clickable
+                                resetGuide()
+                                if (isBack) {
+                                    choice = FrontChoices[0]
+                                } else {
+                                    choice = BackChoices[1]
+                                }
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        SwapCameraIcon()
+                    }
+                }
+            }
+
+            // Подсказка под видоискателем
+            Text(
+                text = helperText,
+                color = MutedText,
+                fontSize = 13.sp,
+                lineHeight = 17.sp,
+                textAlign = TextAlign.Center,
+                minLines = 2,
+                maxLines = 3,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 8.dp, start = 20.dp, end = 20.dp)
+            )
+
+            // Две маленькие иконки (таймер и позы) — пока декоративные
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 6.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TimerIcon()
+                Spacer(modifier = Modifier.width(26.dp))
+                PersonIcon()
+            }
+
+            Spacer(modifier = Modifier.weight(1f))
+
+            // Нижний ряд: галерея, затвор, ✦ / ✕
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 30.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                // Миниатюра последнего снимка
+                Box(
+                    modifier = Modifier
+                        .size(54.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color(0xFF17171A))
+                        .border(1.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(10.dp))
                         .clickable {
-                            if (opening || capturing) return@clickable
-                            resetGuide()
-                            if (isBack) {
-                                choice = FrontChoices[0]
+                            val uri = lastUri
+                            if (uri != null) {
+                                try {
+                                    val intent = Intent(Intent.ACTION_VIEW).apply {
+                                        setDataAndType(uri, "image/*")
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    }
+                                    context.startActivity(intent)
+                                } catch (e: Throwable) {
+                                    infoLine = "Нечем открыть галерею"
+                                }
                             } else {
-                                choice = BackChoices[1]
+                                infoLine = "Снимков пока нет"
                             }
                         },
                     contentAlignment = Alignment.Center
                 ) {
-                    SwapCameraIcon()
+                    val t = thumb
+                    if (t != null) {
+                        Image(
+                            bitmap = t,
+                            contentDescription = "Последний снимок",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        PhotoPlaceholderIcon()
+                    }
                 }
-            }
-        }
 
-        // Подсказка под видоискателем
-        Text(
-            text = helperText,
-            color = MutedText,
-            fontSize = 13.sp,
-            lineHeight = 17.sp,
-            textAlign = TextAlign.Center,
-            minLines = 2,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = 8.dp, start = 20.dp, end = 20.dp)
-        )
-
-        // Две маленькие иконки (таймер и позы) — пока декоративные
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = 6.dp),
-            horizontalArrangement = Arrangement.Center,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            TimerIcon()
-            Spacer(modifier = Modifier.width(26.dp))
-            PersonIcon()
-        }
-
-        Spacer(modifier = Modifier.weight(1f))
-
-        // Нижний ряд: галерея, затвор, ✦ / ✕
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 30.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            // Миниатюра последнего снимка
-            Box(
-                modifier = Modifier
-                    .size(54.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(Color(0xFF17171A))
-                    .border(1.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(10.dp))
-                    .clickable {
-                        val uri = lastUri
-                        if (uri != null) {
-                            try {
-                                val intent = Intent(Intent.ACTION_VIEW).apply {
-                                    setDataAndType(uri, "image/*")
-                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                }
-                                context.startActivity(intent)
-                            } catch (e: Throwable) {
-                                infoLine = "Нечем открыть галерею"
-                            }
-                        } else {
-                            infoLine = "Снимков пока нет"
-                        }
-                    },
-                contentAlignment = Alignment.Center
-            ) {
-                val t = thumb
-                if (t != null) {
-                    Image(
-                        bitmap = t,
-                        contentDescription = "Последний снимок",
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                } else {
-                    PhotoPlaceholderIcon()
-                }
-            }
-
-            // Затвор
-            Box(
-                modifier = Modifier
-                    .size(78.dp)
-                    .clip(CircleShape)
-                    .alpha(if (capturing || opening) 0.55f else 1f)
-                    .border(3.dp, if (capturing) Yellow else Color.White, CircleShape)
-                    .clickable { manualCapture() },
-                contentAlignment = Alignment.Center
-            ) {
+                // Затвор
                 Box(
                     modifier = Modifier
-                        .size(62.dp)
+                        .size(78.dp)
                         .clip(CircleShape)
-                        .background(Color.White)
-                )
-            }
+                        .alpha(if (capturing || opening) 0.55f else 1f)
+                        .border(3.dp, if (capturing) Yellow else Color.White, CircleShape)
+                        .clickable { manualCapture() },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(62.dp)
+                            .clip(CircleShape)
+                            .background(Color.White)
+                    )
+                }
 
-            // ✦ Скан / ✕ Отмена
-            val guideActive = mode == GuideMode.SCANNING || mode == GuideMode.GUIDING || mode == GuideMode.READY
+                // ✦ Скан / ✕ Отмена
+                val guideActive = mode == GuideMode.SCANNING || mode == GuideMode.GUIDING || mode == GuideMode.READY
+                Box(
+                    modifier = Modifier
+                        .size(56.dp)
+                        .clip(CircleShape)
+                        .alpha(if (mode == GuideMode.CAPTURING) 0.5f else 1f)
+                        .background(if (guideActive) Color(0xFF2A2A2E) else Yellow.copy(alpha = 0.16f))
+                        .clickable(enabled = mode != GuideMode.CAPTURING) {
+                            if (mode == GuideMode.IDLE) startScan() else cancelScan()
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (guideActive) {
+                        Text("✕", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                    } else {
+                        SparkleIcon(color = Yellow, size = 26.dp)
+                    }
+                }
+            }
+        }
+
+        // Диалог про ИИ-модель
+        if (modelDialogVisible) {
             Box(
                 modifier = Modifier
-                    .size(56.dp)
-                    .clip(CircleShape)
-                    .alpha(if (mode == GuideMode.CAPTURING) 0.5f else 1f)
-                    .background(if (guideActive) Color(0xFF2A2A2E) else Yellow.copy(alpha = 0.16f))
-                    .clickable(enabled = mode != GuideMode.CAPTURING) {
-                        if (mode == GuideMode.IDLE) startScan() else cancelScan()
-                    },
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.72f))
+                    .pointerInput(Unit) { detectTapGestures { } },
                 contentAlignment = Alignment.Center
             ) {
-                if (guideActive) {
-                    Text("✕", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                } else {
-                    SparkleIcon(color = Yellow, size = 26.dp)
+                Column(
+                    modifier = Modifier
+                        .padding(horizontal = 22.dp)
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(Color(0xFF1C1C1E))
+                        .padding(20.dp)
+                ) {
+                    Text(
+                        text = if (downloading) "Скачивание ИИ-модели" else "ИИ-модель для умного скана",
+                        color = Color.White,
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    if (downloading) {
+                        val frac = dlProgress
+                        if (frac in 0f..1f) {
+                            LinearProgressIndicator(
+                                progress = { frac.coerceIn(0f, 1f) },
+                                color = Yellow,
+                                trackColor = Color(0xFF2C2C2E),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(8.dp)
+                                    .clip(RoundedCornerShape(4.dp))
+                            )
+                        } else {
+                            LinearProgressIndicator(
+                                color = Yellow,
+                                trackColor = Color(0xFF2C2C2E),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(8.dp)
+                                    .clip(RoundedCornerShape(4.dp))
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(10.dp))
+                        val pct = if (frac in 0f..1f) "${(frac * 100).toInt()}%" else "…"
+                        Text(
+                            text = "$pct · ${gb(dlDone)} из ${gb(dlTotal)} ГБ\nМодель Gemma 4 E2B, скачивается один раз.",
+                            color = MutedText,
+                            fontSize = 13.sp,
+                            lineHeight = 18.sp
+                        )
+                        Spacer(modifier = Modifier.height(12.dp))
+                        TextButton(onClick = {
+                            downloadJob?.cancel()
+                            downloadJob = null
+                            downloading = false
+                        }) {
+                            Text("Отменить скачивание", color = Yellow)
+                        }
+                    } else {
+                        Text(
+                            text = "Чтобы камера выбирала красивый кадр и давала советы, как в видео, нужна локальная ИИ-модель Gemma 4 E2B (~2.5 ГБ). Скачивается один раз, потом работает без интернета.",
+                            color = MutedText,
+                            fontSize = 13.sp,
+                            lineHeight = 18.sp
+                        )
+                        val err = downloadError
+                        if (err != null) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text("Ошибка: $err", color = Color(0xFFFF9F0A), fontSize = 12.sp, lineHeight = 16.sp)
+                        }
+                        Spacer(modifier = Modifier.height(14.dp))
+                        Button(
+                            onClick = { startDownload() },
+                            colors = ButtonDefaults.buttonColors(containerColor = Yellow, contentColor = Color.Black),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(if (err == null) "Скачать модель (2.5 ГБ)" else "Повторить скачивание", fontWeight = FontWeight.Bold)
+                        }
+                        Spacer(modifier = Modifier.height(4.dp))
+                        TextButton(
+                            onClick = {
+                                modelDialogVisible = false
+                                startQuickScan()
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Быстрый скан без ИИ (детектор)", color = Color.White)
+                        }
+                        TextButton(
+                            onClick = { modelDialogVisible = false },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Отмена", color = MutedText)
+                        }
+                    }
                 }
             }
         }
     }
+}
+
+private fun gb(bytes: Long): String {
+    if (bytes <= 0L) return "0.00"
+    return String.format(Locale.US, "%.2f", bytes / 1073741824.0)
 }
 
 private fun parseRational(s: String?): Float? {
