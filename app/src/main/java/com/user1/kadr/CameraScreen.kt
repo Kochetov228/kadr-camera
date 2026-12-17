@@ -2,26 +2,17 @@ package com.user1.kadr
 
 import android.Manifest
 import android.content.ContentUris
-import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
+import android.graphics.SurfaceTexture
 import android.net.Uri
 import android.os.Build
-import android.os.Environment
 import android.provider.MediaStore
+import android.view.TextureView
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.camera.core.AspectRatio
-import androidx.camera.core.Camera
-import androidx.camera.core.CameraSelector
-import androidx.camera.core.ImageCapture
-import androidx.camera.core.ImageCaptureException
-import androidx.camera.core.Preview
-import androidx.camera.core.ZoomState
-import androidx.camera.lifecycle.ProcessCameraProvider
-import androidx.camera.view.PreviewView
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -51,7 +42,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -60,13 +50,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
@@ -78,35 +65,46 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.exifinterface.media.ExifInterface
-import androidx.lifecycle.Observer
-import androidx.lifecycle.compose.LocalLifecycleOwner
-import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
-import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
 import java.util.Locale
-import java.util.concurrent.Executor
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
-import kotlin.math.abs
 
 private const val DEFAULT_HELPER = "Нажми ✦, чтобы найти кадр"
 private val Yellow = Color(0xFFFFD21E)
 private val MutedText = Color(0xFFB4B4B8)
 
-private data class ZoomInfo(val ratio: Float = 1f, val min: Float = 1f, val max: Float = 10f)
+/**
+ * Вариант зума: какая физическая камера и какой цифровой кроп внутри неё.
+ * cameraId: "4" — ультравайд 15 мм, "2" — основа 24 мм, "3" — телевик 70 мм, "1" — фронтальная.
+ */
+private data class ZoomChoice(
+    val label: String,
+    val cameraId: String,
+    val factor: Float,
+    val eqText: String,
+    val back: Boolean
+)
 
-private data class ZoomPill(val label: String, val ratio: Float)
+private val BackChoices = listOf(
+    ZoomChoice("0.6x", "4", 1.0f, "15 мм", true),
+    ZoomChoice("1x", "2", 1.0f, "24 мм", true),
+    ZoomChoice("2x", "2", 2.0f, "24 мм", true),
+    ZoomChoice("3x", "3", 1.0f, "70 мм", true),
+    ZoomChoice("6x", "3", 2.0f, "70 мм", true),
+    ZoomChoice("10x", "3", 3.37f, "70 мм", true)
+)
+
+private val FrontChoices = listOf(
+    ZoomChoice("1x", "1", 1.0f, "20 мм", false),
+    ZoomChoice("2x", "1", 2.0f, "20 мм", false),
+    ZoomChoice("4x", "1", 4.0f, "20 мм", false)
+)
 
 @Composable
 fun CameraScreen(onOpenProbe: () -> Unit) {
     val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
     val view = LocalView.current
     val scope = rememberCoroutineScope()
 
@@ -145,47 +143,59 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
             }
             Spacer(modifier = Modifier.height(8.dp))
             TextButton(onClick = onOpenProbe) {
-                Text("Открыть пробник камеры", color = Yellow)
+                Text("Открыть диагностику камер", color = Yellow)
             }
         }
         return
     }
 
-    var lensFacing by remember { mutableIntStateOf(CameraSelector.LENS_FACING_BACK) }
-    val previewView = remember {
-        PreviewView(context).apply {
-            scaleType = PreviewView.ScaleType.FILL_CENTER
-            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+    val engine = remember { Camera2Engine(context) }
+    var previewTexture by remember { mutableStateOf<SurfaceTexture?>(null) }
+    val textureView = remember {
+        TextureView(context).apply {
+            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
+                    previewTexture = st
+                }
+
+                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
+                    // ignore
+                }
+
+                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                    previewTexture = null
+                    return true
+                }
+
+                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
+                    // ignore
+                }
+            }
         }
     }
-    var providerRef by remember { mutableStateOf<ProcessCameraProvider?>(null) }
-    var camera by remember { mutableStateOf<Camera?>(null) }
-    var imageCapture by remember { mutableStateOf<ImageCapture?>(null) }
-    var zoom by remember { mutableStateOf(ZoomInfo()) }
-    var flashOn by remember { mutableStateOf(false) }
+
+    var choice by remember { mutableStateOf(BackChoices[1]) }
+    var opening by remember { mutableStateOf(false) }
     var capturing by remember { mutableStateOf(false) }
     var savedToast by remember { mutableStateOf(false) }
     var infoLine by remember { mutableStateOf<String?>(null) }
     var thumb by remember { mutableStateOf<ImageBitmap?>(null) }
     var lastUri by remember { mutableStateOf<Uri?>(null) }
     var bindError by remember { mutableStateOf<String?>(null) }
+    var flashOn by remember { mutableStateOf(false) }
 
-    // Держим экран включённым; при уходе с экрана камеры освобождаем камеру.
+    val isBack = choice.back
+    val choices = if (isBack) BackChoices else FrontChoices
+
     DisposableEffect(Unit) {
         view.keepScreenOn = true
         onDispose {
             view.keepScreenOn = false
-            try {
-                providerRef?.unbindAll()
-            } catch (e: Throwable) {
-                // ignore
-            }
+            engine.shutdown()
         }
     }
 
-    val isBack = lensFacing == CameraSelector.LENS_FACING_BACK
-
-    // 1. Последний снимок для миниатюры галереи.
+    // Последний снимок для миниатюры галереи
     LaunchedEffect(Unit) {
         val uri = withContext(Dispatchers.IO) { findLatestSaved(context) }
         if (uri != null) {
@@ -194,7 +204,6 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
         }
     }
 
-    // 3. Автоскрытие подсказок.
     LaunchedEffect(savedToast) {
         if (savedToast) {
             delay(2200)
@@ -203,121 +212,53 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
     }
     LaunchedEffect(infoLine) {
         if (infoLine != null) {
-            delay(15000)
+            delay(20000)
             infoLine = null
         }
     }
-    // 3. Привязка камеры.
-    LaunchedEffect(previewView, lensFacing) {
-        val pv = previewView
+
+    // Открытие камеры при смене объектива (или когда появилась поверхность превью)
+    LaunchedEffect(previewTexture, choice.cameraId) {
+        val st = previewTexture ?: return@LaunchedEffect
+        opening = true
         bindError = null
-        try {
-            val executor = ContextCompat.getMainExecutor(context)
-            val provider = ProcessCameraProvider.getInstance(context).awaitResult(executor)
-            providerRef = provider
-            val preview = Preview.Builder()
-                .setTargetAspectRatio(AspectRatio.RATIO_4_3)
-                .build()
-            preview.setSurfaceProvider(pv.surfaceProvider)
-            val ic = ImageCapture.Builder()
-                .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
-                .setTargetAspectRatio(AspectRatio.RATIO_4_3)
-                .build()
-            val selector = CameraSelector.Builder().requireLensFacing(lensFacing).build()
-            provider.unbindAll()
-            val cam = provider.bindToLifecycle(lifecycleOwner, selector, preview, ic)
-            camera = cam
-            imageCapture = ic
-        } catch (e: Throwable) {
-            bindError = e.message ?: e.javaClass.simpleName
-            camera = null
-            imageCapture = null
-        }
+        val ok = engine.open(choice.cameraId, st, choice.factor)
+        opening = false
+        if (!ok) bindError = engine.lastError ?: "камера не открылась"
     }
 
-    // 5. Наблюдаем за зумом.
-    DisposableEffect(camera) {
-        val cam = camera
-        val observer = Observer<ZoomState> { z ->
-            zoom = ZoomInfo(z.zoomRatio, z.minZoomRatio, z.maxZoomRatio)
+    fun selectChoice(c: ZoomChoice) {
+        if (opening || capturing) return
+        val prev = choice
+        choice = c
+        if (c.cameraId == prev.cameraId) {
+            engine.setZoom(c.factor)
         }
-        cam?.cameraInfo?.zoomState?.observeForever(observer)
-        cam?.cameraInfo?.zoomState?.value?.let { z ->
-            zoom = ZoomInfo(z.zoomRatio, z.minZoomRatio, z.maxZoomRatio)
-        }
-        onDispose {
-            cam?.cameraInfo?.zoomState?.removeObserver(observer)
-        }
-    }
-
-    fun setZoom(ratio: Float) {
-        val cam = camera ?: return
-        val target = ratio.coerceIn(zoom.min, zoom.max)
-        cam.cameraControl.setZoomRatio(target)
     }
 
     fun takePhoto() {
-        val ic = imageCapture ?: return
-        if (capturing) return
+        if (capturing || opening) return
         capturing = true
-        val back = lensFacing == CameraSelector.LENS_FACING_BACK
-        ic.flashMode = if (flashOn && back) ImageCapture.FLASH_MODE_ON else ImageCapture.FLASH_MODE_OFF
-        val name = "KADR_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val options: ImageCapture.OutputFileOptions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val cv = ContentValues().apply {
-                put(MediaStore.Images.Media.DISPLAY_NAME, "$name.jpg")
-                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-                put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/Kadr")
-            }
-            ImageCapture.OutputFileOptions.Builder(
-                context.contentResolver,
-                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                cv
-            ).build()
-        } else {
-            val dir = File(context.getExternalFilesDir(Environment.DIRECTORY_PICTURES), "Kadr").apply { mkdirs() }
-            ImageCapture.OutputFileOptions.Builder(File(dir, "$name.jpg")).build()
-        }
-        ic.takePicture(
-            options,
-            ContextCompat.getMainExecutor(context),
-            object : ImageCapture.OnImageSavedCallback {
-                override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
-                    capturing = false
+        scope.launch {
+            try {
+                val bytes = engine.captureJpeg(flashOn && isBack)
+                val uri = withContext(Dispatchers.IO) { engine.saveJpeg(bytes) }
+                if (uri != null) {
+                    lastUri = uri
                     savedToast = true
-                    scope.launch {
-                        val uri = outputFileResults.savedUri
-                            ?: withContext(Dispatchers.IO) { findLatestSaved(context) }
-                        if (uri != null) {
-                            lastUri = uri
-                            val info = withContext(Dispatchers.IO) { readShotInfo(context, uri) }
-                            val bmp = withContext(Dispatchers.IO) { loadThumb(context, uri) }
-                            infoLine = info
-                            if (bmp != null) thumb = bmp
-                        } else {
-                            infoLine = "Сохранено"
-                        }
-                    }
+                    val info = withContext(Dispatchers.IO) { readShotInfo(context, uri) }
+                    val bmp = withContext(Dispatchers.IO) { loadThumb(context, uri) }
+                    infoLine = info
+                    if (bmp != null) thumb = bmp
+                } else {
+                    infoLine = "Не удалось сохранить снимок"
                 }
-
-                override fun onError(exception: ImageCaptureException) {
-                    capturing = false
-                    infoLine = "Ошибка съёмки: ${exception.message}"
-                }
+            } catch (e: Throwable) {
+                infoLine = "Ошибка съёмки: ${e.message ?: e.javaClass.simpleName}"
+            } finally {
+                capturing = false
             }
-        )
-    }
-
-    // Пилюли зума: для задней камеры 0.7x / 1x / 2x / 3x / 10x, для фронтальной попроще.
-    val pills: List<ZoomPill> = remember(zoom.min, zoom.max, isBack) {
-        val raw = if (isBack) {
-            listOf(zoom.min, 1f, 2f, 3f, 10f)
-        } else {
-            listOf(1f, 2f, 4f)
         }
-        raw.map { r -> r.coerceIn(zoom.min, zoom.max) }
-            .distinctBy { (it * 100).toInt() }
-            .map { r -> ZoomPill(pillLabel(r), r) }
     }
 
     val helperText = infoLine ?: DEFAULT_HELPER
@@ -345,7 +286,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                 Text("⌄", color = Color.White.copy(alpha = 0.8f), fontSize = 14.sp)
             }
             Spacer(modifier = Modifier.weight(1f))
-            if (isBack) {
+            if (choice.cameraId == "2") {
                 Box(
                     modifier = Modifier
                         .size(38.dp)
@@ -375,7 +316,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                 .background(Color.Black)
         ) {
             AndroidView(
-                factory = { previewView },
+                factory = { textureView },
                 modifier = Modifier.fillMaxSize()
             )
 
@@ -401,10 +342,11 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                 drawLine(c, Offset(cx, cy + gap), Offset(cx, cy + gap + tick), sw)
             }
 
-            // Отладочный чип зума
+            // Отладочный чип: выбранный объектив
             Text(
-                text = String.format(Locale.US, "zoom %.2fx", zoom.ratio),
-                color = Color.White.copy(alpha = 0.7f),
+                text = "${choice.label} · cam ${choice.cameraId} · ${choice.eqText}" +
+                    (if (chooseIsDigital(choice)) " (цифра)" else " (оптика)"),
+                color = Color.White.copy(alpha = 0.75f),
                 fontSize = 10.sp,
                 fontFamily = FontFamily.Monospace,
                 modifier = Modifier
@@ -413,6 +355,18 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                     .background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(7.dp))
                     .padding(horizontal = 7.dp, vertical = 3.dp)
             )
+
+            if (opening) {
+                Text(
+                    text = "Открываю объектив…",
+                    color = Color.White,
+                    fontSize = 12.sp,
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+                        .padding(horizontal = 12.dp, vertical = 7.dp)
+                )
+            }
 
             if (bindError != null) {
                 Text(
@@ -447,20 +401,20 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                     .align(Alignment.BottomCenter)
                     .padding(bottom = 10.dp)
                     .background(Color.Black.copy(alpha = 0.32f), RoundedCornerShape(50))
-                    .padding(horizontal = 6.dp, vertical = 3.dp),
+                    .padding(horizontal = 4.dp, vertical = 3.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                pills.forEach { pill ->
-                    val selected = abs(zoom.ratio - pill.ratio) < 0.12f
+                choices.forEach { c ->
+                    val selected = c.label == choice.label
                     Box(
                         modifier = Modifier
                             .size(38.dp)
                             .clip(CircleShape)
-                            .clickable { setZoom(pill.ratio) },
+                            .clickable { selectChoice(c) },
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = pill.label,
+                            text = c.label,
                             color = if (selected) Yellow else Color.White,
                             fontSize = 14.sp,
                             fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
@@ -469,7 +423,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                 }
                 Box(
                     modifier = Modifier
-                        .padding(horizontal = 4.dp)
+                        .padding(horizontal = 3.dp)
                         .width(1.dp)
                         .height(20.dp)
                         .background(Color.White.copy(alpha = 0.22f))
@@ -479,10 +433,11 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                         .size(38.dp)
                         .clip(CircleShape)
                         .clickable {
-                            lensFacing = if (lensFacing == CameraSelector.LENS_FACING_BACK) {
-                                CameraSelector.LENS_FACING_FRONT
+                            if (opening || capturing) return@clickable
+                            if (isBack) {
+                                choice = FrontChoices[0]
                             } else {
-                                CameraSelector.LENS_FACING_BACK
+                                choice = BackChoices[1]
                             }
                         },
                     contentAlignment = Alignment.Center
@@ -570,8 +525,8 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                 modifier = Modifier
                     .size(78.dp)
                     .clip(CircleShape)
-                    .alpha(if (capturing) 0.55f else 1f)
-                    .border(3.dp, Color.White, CircleShape)
+                    .alpha(if (capturing || opening) 0.55f else 1f)
+                    .border(3.dp, if (capturing) Yellow else Color.White, CircleShape)
                     .clickable { takePhoto() },
                 contentAlignment = Alignment.Center
             ) {
@@ -598,25 +553,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
     }
 }
 
-private fun pillLabel(r: Float): String {
-    val rounded = Math.round(r * 10f) / 10f
-    return if (abs(rounded - rounded.toInt()) < 0.01f) {
-        "${rounded.toInt()}x"
-    } else {
-        String.format(Locale.US, "%.1fx", rounded)
-    }
-}
-
-private suspend fun <T> ListenableFuture<T>.awaitResult(executor: Executor): T =
-    suspendCancellableCoroutine { cont ->
-        addListener({
-            try {
-                cont.resume(get())
-            } catch (e: Throwable) {
-                cont.resumeWithException(e)
-            }
-        }, executor)
-    }
+private fun chooseIsDigital(c: ZoomChoice): Boolean = c.factor > 1.001f
 
 private fun parseRational(s: String?): Float? {
     if (s.isNullOrBlank()) return null
