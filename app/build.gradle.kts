@@ -12,8 +12,8 @@ android {
         applicationId = "com.user1.kadr"
         minSdk = 26
         targetSdk = 35
-        versionCode = 8
-        versionName = "0.8.0-ai2"
+        versionCode = 9
+        versionName = "0.8.1-sign"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -24,9 +24,23 @@ android {
         noCompress += "tflite"
     }
 
+    signingConfigs {
+        // Постоянный ключ подписи: все версии ставятся поверх без удаления, данные (и модель ИИ) сохраняются.
+        create("stable") {
+            storeFile = rootProject.file("signing/kadr.jks")
+            storePassword = "kadrpass123"
+            keyAlias = "kadr"
+            keyPassword = "kadrpass123"
+        }
+    }
+
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("stable")
+        }
         release {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("stable")
         }
     }
 
